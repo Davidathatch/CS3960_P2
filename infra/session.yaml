@@ -1,0 +1,296 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CS3960 P2 - temporary session stack. Create at the start of a work session,
+  delete at the end: IAM roles, SSM endpoints, internal ALB, ASG, Locust.
+
+Parameters:
+  PersistentStackName:
+    Type: String
+    Default: p2-persistent
+  InstanceSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Two subnets in different AZs (ALB requires 2 AZs).
+  EndpointSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnet(s) for SSM endpoints. One subnet halves the endpoint cost.
+  AmiId:
+    # Plain ID, not an SSM parameter path: our permission set can't read SSM parameters.
+    Type: AWS::EC2::Image::Id
+    Default: ami-0c09db4d8b86a32d2   # course ApprovedArmAmi (AL2023 arm64)
+  RuntimeBoundaryArn:
+    Type: String
+    Default: arn:aws:iam::582621604980:policy/P2Team03RuntimeBoundary
+    Description: Permissions boundary the course requires on every role we create.
+  AppInstanceType:
+    Type: String
+    Default: t4g.small
+  LocustInstanceType:
+    Type: String
+    Default: t4g.medium
+  DesiredCapacity:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 4
+  CacheEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Toggles the per-instance cache for an experiment run.
+  HealthCheckPath:
+    Type: String
+    Default: /health
+  EnableLocust:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Create the Locust load generator (needs locust.tar.gz in the artifact bucket).
+
+Conditions:
+  LocustEnabled: !Equals [!Ref EnableLocust, "true"]
+
+Resources:
+  # ---------- IAM ----------
+  AppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !Ref RuntimeBoundaryArn
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: links-table-rw
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
+                Resource:
+                  Fn::ImportValue: !Sub "${PersistentStackName}-TableArn"
+        - PolicyName: read-artifacts
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - "${BucketArn}/*"
+                  - BucketArn:
+                      Fn::ImportValue: !Sub "${PersistentStackName}-ArtifactBucketArn"
+
+  AppInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref AppRole]
+
+  LocustRole:
+    Type: AWS::IAM::Role
+    Condition: LocustEnabled
+    Properties:
+      PermissionsBoundary: !Ref RuntimeBoundaryArn
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: read-artifacts
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - "${BucketArn}/*"
+                  - BucketArn:
+                      Fn::ImportValue: !Sub "${PersistentStackName}-ArtifactBucketArn"
+
+  LocustInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: LocustEnabled
+    Properties:
+      Roles: [!Ref LocustRole]
+
+  # ---------- SSM interface endpoints (cost money -> temporary) ----------
+  SsmEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: { "Fn::ImportValue": !Sub "${PersistentStackName}-VpcId" }
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssm
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref EndpointSubnetIds
+      SecurityGroupIds: [{ "Fn::ImportValue": !Sub "${PersistentStackName}-EndpointSG" }]
+
+  SsmMessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: { "Fn::ImportValue": !Sub "${PersistentStackName}-VpcId" }
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssmmessages
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref EndpointSubnetIds
+      SecurityGroupIds: [{ "Fn::ImportValue": !Sub "${PersistentStackName}-EndpointSG" }]
+
+  Ec2MessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: { "Fn::ImportValue": !Sub "${PersistentStackName}-VpcId" }
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ec2messages
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref EndpointSubnetIds
+      SecurityGroupIds: [{ "Fn::ImportValue": !Sub "${PersistentStackName}-EndpointSG" }]
+
+  # ---------- Load balancer ----------
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internal
+      Type: application
+      Subnets: !Ref InstanceSubnetIds
+      SecurityGroups: [{ "Fn::ImportValue": !Sub "${PersistentStackName}-AlbSG" }]
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: { "Fn::ImportValue": !Sub "${PersistentStackName}-VpcId" }
+      Protocol: HTTP
+      Port: { "Fn::ImportValue": !Sub "${PersistentStackName}-AppPort" }
+      TargetType: instance
+      HealthCheckPath: !Ref HealthCheckPath
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ---------- App instances ----------
+  AppLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref AppInstanceType
+        IamInstanceProfile: { Arn: !GetAtt AppInstanceProfile.Arn }
+        MetadataOptions:
+          HttpTokens: required          # IMDSv2 only
+          HttpPutResponseHopLimit: 1
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: false
+            Groups: [{ "Fn::ImportValue": !Sub "${PersistentStackName}-AppSG" }]
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: { VolumeSize: 8, VolumeType: gp3, Iops: 3000, Throughput: 125, Encrypted: true, DeleteOnTermination: true }
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              set -euxo pipefail
+              # dnf works without internet: AL2023 repos are served from S3 via the gateway endpoint.
+              # The app needs Python >= 3.12; AL2023's default python3 is 3.9.
+              dnf install -y python3.12
+              mkdir -p /opt/app && cd /opt/app
+              aws s3 cp s3://${Bucket}/app.tar.gz . --region ${AWS::Region}
+              tar xzf app.tar.gz
+              python3.12 -m venv /opt/app/venv
+              # wheels/ is vendored into the bundle (built by build.sh) because pip can't reach PyPI.
+              /opt/app/venv/bin/pip install --no-index --find-links wheels/ -r requirements.txt
+              cat > /etc/systemd/system/shortener.service <<EOF
+              [Unit]
+              After=network-online.target
+              [Service]
+              WorkingDirectory=/opt/app
+              Environment=TABLE_NAME=${Table}
+              Environment=AWS_REGION=${AWS::Region}
+              Environment=CACHE_ENABLED=${CacheEnabled}
+              Environment=PORT=${Port}
+              # app.py has no __main__ block, so run it through uvicorn.
+              ExecStart=/opt/app/venv/bin/uvicorn app:app --host 0.0.0.0 --port ${Port}
+              Restart=always
+              [Install]
+              WantedBy=multi-user.target
+              EOF
+              systemctl daemon-reload
+              systemctl enable --now shortener
+            - Bucket: { "Fn::ImportValue": !Sub "${PersistentStackName}-ArtifactBucket" }
+              Table: { "Fn::ImportValue": !Sub "${PersistentStackName}-TableName" }
+              Port: { "Fn::ImportValue": !Sub "${PersistentStackName}-AppPort" }
+
+  AppAsg:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [SsmEndpoint, SsmMessagesEndpoint, Ec2MessagesEndpoint]
+    Properties:
+      MinSize: "1"
+      MaxSize: "4"                     # hard cap from the design doc
+      DesiredCapacity: !Ref DesiredCapacity
+      VPCZoneIdentifier: !Ref InstanceSubnetIds
+      LaunchTemplate:
+        LaunchTemplateId: !Ref AppLaunchTemplate
+        Version: !GetAtt AppLaunchTemplate.LatestVersionNumber
+      TargetGroupARNs: [!Ref TargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 180
+      Tags:
+        - { Key: Name, Value: p2-shortener, PropagateAtLaunch: true }
+
+  # ---------- Load generator ----------
+  LocustInstance:
+    Type: AWS::EC2::Instance
+    Condition: LocustEnabled
+    DependsOn: [SsmEndpoint, SsmMessagesEndpoint, Ec2MessagesEndpoint]
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref LocustInstanceType
+      IamInstanceProfile: !Ref LocustInstanceProfile
+      SubnetId: !Select [0, !Ref InstanceSubnetIds]
+      SecurityGroupIds: [{ "Fn::ImportValue": !Sub "${PersistentStackName}-LocustSG" }]
+      MetadataOptions:
+        HttpTokens: required
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: 8, VolumeType: gp3, Iops: 3000, Throughput: 125, Encrypted: true, DeleteOnTermination: true }
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            set -euxo pipefail
+            dnf install -y python3 python3-pip
+            mkdir -p /opt/locust && cd /opt/locust
+            aws s3 cp s3://${Bucket}/locust.tar.gz . --region ${AWS::Region}
+            tar xzf locust.tar.gz
+            pip3 install --no-index --find-links wheels/ locust
+            echo "http://${AlbDns}" > /opt/locust/TARGET
+          - Bucket: { "Fn::ImportValue": !Sub "${PersistentStackName}-ArtifactBucket" }
+            AlbDns: !GetAtt Alb.DNSName
+      Tags:
+        - { Key: Name, Value: p2-locust }
+
+Outputs:
+  AlbDnsName:
+    Value: !GetAtt Alb.DNSName
+  LocustInstanceId:
+    Condition: LocustEnabled
+    Value: !Ref LocustInstance
+  AppAsgName:
+    Value: !Ref AppAsg

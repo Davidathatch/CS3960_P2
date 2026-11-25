@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Build build/app.tar.gz for the link shortener instances.
+#
+# The instances are ARM (t4g), run Python 3.12, and have no internet access, so
+# the bundle carries the app plus every dependency as an aarch64/cp312 wheel.
+#
+# Usage: ./build.sh [git-ref]      (default: main)
+# Needs: git, and uv (installed into build/.tools if missing).
+set -euo pipefail
+cd "$(dirname "$0")"
+
+APP_REPO="https://github.com/rstutsman/url-shortener.git"
+APP_REF="${1:-main}"
+PY_VERSION="3.12"                       # must match the python3.12 installed by session.yaml
+PLATFORM="manylinux2014_aarch64"        # t4g = Graviton (arm64)
+
+BUILD=build
+STAGE="$BUILD/app"
+rm -rf "$STAGE" "$BUILD/src" "$BUILD/app.tar.gz"
+mkdir -p "$STAGE"
+
+# ---------- uv (exports the lockfile, provides a Python 3.12 for pip) ----------
+if command -v uv >/dev/null; then
+  UV=uv
+else
+  if [ ! -x "$BUILD/.tools/bin/uv" ]; then
+    echo "uv not found; installing it into $BUILD/.tools"
+    python3 -m venv "$BUILD/.tools"
+    "$BUILD/.tools/bin/pip" install --quiet uv
+  fi
+  UV="$BUILD/.tools/bin/uv"
+fi
+
+# ---------- App source ----------
+git clone --quiet "$APP_REPO" "$BUILD/src"
+git -C "$BUILD/src" checkout --quiet "$APP_REF"
+COMMIT=$(git -C "$BUILD/src" rev-parse HEAD)
+
+cp "$BUILD/src/app.py" "$STAGE/"
+cp -r "$BUILD/src/static" "$STAGE/"
+echo "$APP_REPO $COMMIT" > "$STAGE/VERSION"
+
+# ---------- Pinned requirements from uv.lock ----------
+"$UV" export --project "$BUILD/src" --frozen --no-dev --no-hashes --no-emit-project \
+  > "$STAGE/requirements.txt"
+
+# ---------- Wheels for the instances ----------
+# Run pip under Python 3.12 so the lockfile's python_version markers resolve
+# the same way they will on the instance; --platform picks ARM Linux wheels.
+"$UV" run --no-project --python "$PY_VERSION" --with pip -- \
+  python -m pip download --quiet --no-deps \
+    -r "$STAGE/requirements.txt" -d "$STAGE/wheels" \
+    --platform "$PLATFORM" --python-version "$PY_VERSION" \
+    --implementation cp --only-binary=:all:
+
+tar czf "$BUILD/app.tar.gz" -C "$STAGE" .
+echo "Built $BUILD/app.tar.gz from $COMMIT ($(ls "$STAGE/wheels" | wc -l) wheels)"

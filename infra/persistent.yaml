@@ -1,0 +1,114 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CS3960 P2 - persistent stack. Cheap/free while idle, so it stays up between
+  sessions: DynamoDB table, gateway endpoints, artifact bucket. The VPC, subnets
+  and security groups come from the course baseline stack (our permission set
+  can't create security groups), and are re-exported here for the session stack.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Team VPC from the course baseline stack.
+  RouteTableIds:
+    Type: CommaDelimitedList
+    Description: Route table(s) used by the instance subnets (for gateway endpoints).
+  AppPort:
+    Type: Number
+    Default: 8080
+    Description: Port the link shortener listens on (the baseline target SG allows 8080).
+  # Course-provided security groups (cs3960-team03-p1/p2-baseline). Their rules:
+  #   LocustSG   -> AlbSG:80    -> AppSG:8080,   AppSG/LocustSG -> EndpointSG:443
+  AlbSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Internal ALB SG - HTTP from the load generator only.
+  AppSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Backend SG - port 8080 from the ALB only.
+  LocustSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Load generator SG - no inbound traffic.
+  EndpointSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: SSM interface endpoint SG - HTTPS from app/load generator only.
+
+Resources:
+  # ---------- Shared state ----------
+  LinksTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain          # never lose data if the stack is deleted by accident
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST  # on-demand, $0 when idle
+      AttributeDefinitions:
+        - AttributeName: code
+          AttributeType: S
+      KeySchema:
+        - AttributeName: code
+          KeyType: HASH
+      # Encrypted at rest with the default AWS-owned key. (SSEEnabled: true would
+      # switch to a KMS key, and our permission set has no KMS access.)
+
+  # ---------- Artifacts (app code, wheels, locustfile) ----------
+  # Instances have no internet access, so they pull everything from here
+  # through the S3 gateway endpoint.
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # ---------- Gateway endpoints (free) ----------
+  DynamoDBEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.dynamodb
+      VpcEndpointType: Gateway
+      RouteTableIds: !Ref RouteTableIds
+
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds: !Ref RouteTableIds
+
+Outputs:
+  VpcId:
+    Value: !Ref VpcId
+    Export: { Name: !Sub "${AWS::StackName}-VpcId" }
+  TableName:
+    Value: !Ref LinksTable
+    Export: { Name: !Sub "${AWS::StackName}-TableName" }
+  TableArn:
+    Value: !GetAtt LinksTable.Arn
+    Export: { Name: !Sub "${AWS::StackName}-TableArn" }
+  ArtifactBucket:
+    Value: !Ref ArtifactBucket
+    Export: { Name: !Sub "${AWS::StackName}-ArtifactBucket" }
+  ArtifactBucketArn:
+    Value: !GetAtt ArtifactBucket.Arn
+    Export: { Name: !Sub "${AWS::StackName}-ArtifactBucketArn" }
+  LocustSG:
+    Value: !Ref LocustSecurityGroupId
+    Export: { Name: !Sub "${AWS::StackName}-LocustSG" }
+  AlbSG:
+    Value: !Ref AlbSecurityGroupId
+    Export: { Name: !Sub "${AWS::StackName}-AlbSG" }
+  AppSG:
+    Value: !Ref AppSecurityGroupId
+    Export: { Name: !Sub "${AWS::StackName}-AppSG" }
+  EndpointSG:
+    Value: !Ref EndpointSecurityGroupId
+    Export: { Name: !Sub "${AWS::StackName}-EndpointSG" }
+  AppPort:
+    Value: !Ref AppPort
+    Export: { Name: !Sub "${AWS::StackName}-AppPort" }
