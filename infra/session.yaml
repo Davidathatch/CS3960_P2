@@ -69,7 +69,8 @@ Resources:
             Version: "2012-10-17"
             Statement:
               - Effect: Allow
-                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
+                # Scan is only for GET /links (the web page's link list).
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Scan]
                 Resource:
                   Fn::ImportValue: !Sub "${PersistentStackName}-TableArn"
         - PolicyName: read-artifacts

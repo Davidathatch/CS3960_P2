@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>URL Shortener</title>
+    <style>
+      table { border-collapse: collapse; }
+      th, td { border: 1px solid #999; padding: 0.3rem 0.5rem; text-align: left; }
+      #refresh-links { margin-top: 0.75rem; }
+    </style>
+  </head>
+  <body>
+    <h1>URL Shortener</h1>
+
+    <p>
+      Page served by instance <code>{{BACKEND}}</code>,
+      host <code>{{HOSTNAME}}</code>, process <code>{{PID}}</code>.
+    </p>
+
+    <form>
+      <input name="url" type="url" placeholder="https://www.utah.edu" required>
+      <button>Shorten</button>
+    </form>
+
+    <button id="refresh-links" type="button">Refresh links</button>
+    <p id="list-source"></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Short link</th>
+          <th>Destination</th>
+          <th>Clicks</th>
+        </tr>
+      </thead>
+      <tbody id="links"></tbody>
+    </table>
+
+    <p><a href="/docs">API documentation</a></p>
+
+    <script>
+      const form = document.querySelector("form");
+      const source = document.querySelector("#list-source");
+      const links = document.querySelector("#links");
+
+      async function refreshLinks() {
+        try {
+          const response = await fetch("/links");
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+          const value = await response.json();
+          source.textContent =
+            `Links from instance ${value.backend}, host ${value.hostname}, process ${value.pid}:`;
+          links.replaceChildren(...value.links.map((link) => {
+            const row = document.createElement("tr");
+            const shortUrl = new URL(`/u/${link.code}`, location.origin);
+            const shortLink = document.createElement("a");
+            const destination = document.createElement("a");
+
+            shortLink.href = shortUrl;
+            shortLink.textContent = shortUrl;
+            destination.href = link.url;
+            destination.textContent = link.url;
+            row.insertCell().append(shortLink);
+            row.insertCell().append(destination);
+            row.insertCell().textContent = link.clicks;
+            return row;
+          }));
+        } catch (error) {
+          source.textContent = `Request failed: ${error.message}`;
+          links.replaceChildren();
+        }
+      }
+
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+
+        const response = await fetch("/links", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: form.url.value }),
+        });
+
+        if (!response.ok) {
+          source.textContent = "Invalid URL";
+          return;
+        }
+
+        form.reset();
+        await refreshLinks();
+      });
+
+      document.querySelector("#refresh-links").addEventListener("click", refreshLinks);
+      refreshLinks();
+    </script>
+  </body>
+</html>
