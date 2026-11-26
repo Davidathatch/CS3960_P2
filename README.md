@@ -6,8 +6,8 @@ DynamoDB. See [docs/design.md](docs/design.md) for the design.
 
 > **Status:** the infrastructure deploys and serves the app. The app (in
 > [`app/`](app/)) now stores links and click counts in DynamoDB, so a link
-> created on one instance resolves on any other; this still needs to be checked
-> on AWS. The per-instance cache and the Locust load generator aren't set up yet.
+> created on one instance resolves on any other (checked on AWS with two
+> instances). The per-instance cache and the Locust load generator aren't set up yet.
 
 ## `app/`
 
