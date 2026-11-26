@@ -4,19 +4,20 @@
 # The instances are ARM (t4g), run Python 3.12, and have no internet access, so
 # the bundle carries the app plus every dependency as an aarch64/cp312 wheel.
 #
-# Usage: ./build.sh [git-ref]      (default: main)
+# The app source is ../app in this repo (the P1 shortener ported to DynamoDB).
+#
+# Usage: ./build.sh
 # Needs: git, and uv (installed into build/.tools if missing).
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP_REPO="https://github.com/rstutsman/url-shortener.git"
-APP_REF="${1:-main}"
+APP_DIR="../app"
 PY_VERSION="3.12"                       # must match the python3.12 installed by session.yaml
 PLATFORM="manylinux2014_aarch64"        # t4g = Graviton (arm64)
 
 BUILD=build
 STAGE="$BUILD/app"
-rm -rf "$STAGE" "$BUILD/src" "$BUILD/app.tar.gz"
+rm -rf "$STAGE" "$BUILD/app.tar.gz"
 mkdir -p "$STAGE"
 
 # ---------- uv (exports the lockfile, provides a Python 3.12 for pip) ----------
@@ -32,16 +33,16 @@ else
 fi
 
 # ---------- App source ----------
-git clone --quiet "$APP_REPO" "$BUILD/src"
-git -C "$BUILD/src" checkout --quiet "$APP_REF"
-COMMIT=$(git -C "$BUILD/src" rev-parse HEAD)
+# Record which commit the bundle came from, and flag uncommitted app changes.
+COMMIT=$(git rev-parse --short HEAD)
+git diff --quiet HEAD -- "$APP_DIR" || COMMIT="$COMMIT+uncommitted"
 
-cp "$BUILD/src/app.py" "$STAGE/"
-cp -r "$BUILD/src/static" "$STAGE/"
-echo "$APP_REPO $COMMIT" > "$STAGE/VERSION"
+cp "$APP_DIR/app.py" "$STAGE/"
+cp -r "$APP_DIR/static" "$STAGE/"
+echo "$COMMIT" > "$STAGE/VERSION"
 
 # ---------- Pinned requirements from uv.lock ----------
-"$UV" export --project "$BUILD/src" --frozen --no-dev --no-hashes --no-emit-project \
+"$UV" export --project "$APP_DIR" --frozen --no-dev --no-hashes --no-emit-project \
   > "$STAGE/requirements.txt"
 
 # ---------- Wheels for the instances ----------

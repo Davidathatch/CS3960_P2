@@ -4,9 +4,31 @@ The P1 URL shortener ([rstutsman/url-shortener](https://github.com/rstutsman/url
 scaled out to several instances behind an internal ALB, with links stored in
 DynamoDB. See [docs/design.md](docs/design.md) for the design.
 
-> **Status:** the infrastructure deploys and serves the app, but the app still
-> keeps links in memory. Until it's ported to DynamoDB, a link created on one
-> instance won't resolve on another. The Locust load generator isn't set up yet.
+> **Status:** the infrastructure deploys and serves the app. The app (in
+> [`app/`](app/)) now stores links and click counts in DynamoDB, so a link
+> created on one instance resolves on any other (checked on AWS with two
+> instances). The per-instance cache and the Locust load generator aren't set up yet.
+
+## `app/`
+
+The P1 URL shortener ([rstutsman/url-shortener, `p1` branch](https://github.com/rstutsman/url-shortener/tree/p1))
+with its in-memory dictionaries replaced by the shared DynamoDB table:
+
+| Endpoint | DynamoDB calls |
+|---|---|
+| `POST /links` | `PutItem` with `attribute_not_exists(code)`, so two instances can't claim the same code; retries with a new code if taken |
+| `GET /u/{code}` | `GetItem` for the URL (eventually consistent, retried once strongly consistent on a miss), then `UpdateItem ADD clicks 1` (atomic, so no lost clicks) |
+| `GET /stats/{code}` | `GetItem`, strongly consistent |
+| `GET /links` | `Scan` of the whole table (for the web page; keep it out of load tests) |
+
+It reads `TABLE_NAME`, `AWS_REGION` and `BACKEND_ID` from the environment
+(`session.yaml` sets them). The tests use a fake DynamoDB
+([moto](https://docs.getmoto.org/)), so they need no AWS account:
+
+```bash
+cd app
+uv run python -m unittest discover -s tests -v
+```
 
 ## `infra/`
 
@@ -14,7 +36,7 @@ DynamoDB. See [docs/design.md](docs/design.md) for the design.
 |---|---|
 | `persistent.yaml` | CloudFormation stack `p2-persistent`. Free or nearly free while idle, so it stays up between sessions: DynamoDB table, artifact S3 bucket, S3/DynamoDB gateway endpoints. Re-exports the course security groups for the session stack. |
 | `session.yaml` | CloudFormation stack `p2-session`. **Billed hourly**, so create it for a work session and delete it after: IAM roles, SSM interface endpoints, internal ALB, auto-scaling group of app instances, and (optionally) the Locust instance. |
-| `build.sh` | Builds `build/app.tar.gz`: the app source plus all its dependencies as ARM/Python 3.12 wheels, because the instances have no internet access. |
+| `build.sh` | Builds `build/app.tar.gz`: the app in `../app` plus all its dependencies as ARM/Python 3.12 wheels, because the instances have no internet access. |
 | `up.sh` | Starts a session: deploys `p2-persistent`, uploads the bundles, deploys `p2-session`. |
 | `down.sh` | Ends a session: deletes `p2-session`. Leaves `p2-persistent` alone. |
 | `config.env` | Team network settings (VPC, subnets, route table, security groups). Copy from `config.env.example`. |
@@ -64,7 +86,7 @@ Prerequisites: the AWS CLI, the
 cd infra
 cp config.env.example config.env   # first time only; fill in from the baseline stack
 
-./build.sh            # build build/app.tar.gz (optional: ./build.sh <git-ref>)
+./build.sh            # build build/app.tar.gz from ../app
 ./up.sh false 1       # args: cache=true|false, number of app instances (1-4)
 ```
 
