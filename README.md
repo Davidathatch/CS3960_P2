@@ -39,6 +39,9 @@ uv run python -m unittest discover -s tests -v
 | `build.sh` | Builds `build/app.tar.gz`: the app in `../app` plus all its dependencies as ARM/Python 3.12 wheels, because the instances have no internet access. |
 | `up.sh` | Starts a session: deploys `p2-persistent`, uploads the bundles, deploys `p2-session`. |
 | `down.sh` | Ends a session: deletes `p2-session`. Leaves `p2-persistent` alone. |
+| `scale.sh` | Changes the number of app instances (1–4) in a running session through CloudFormation, then waits for them to be healthy. |
+| `wait-healthy.sh` | Waits until every ASG instance passes the ALB health check. `up.sh` and `scale.sh` call it. |
+| `asg-check.sh` | Checks that a link created on one instance resolves on all of them, and with `--replace` that it survives the instance being replaced. |
 | `config.env` | Team network settings (VPC, subnets, route table, security groups). Copy from `config.env.example`. |
 
 ### How it fits together
@@ -92,6 +95,14 @@ cp config.env.example config.env   # first time only; fill in from the baseline 
 
 - `up.sh` runs `build.sh` itself if there's no bundle. **After the app changes,
   rerun `./build.sh`**, because an existing bundle isn't rebuilt.
+- `up.sh` waits until every instance passes the ALB health check, so when it
+  finishes the service is ready to test.
+- Rerunning `up.sh` on a running session with a different cache setting or a
+  rebuilt bundle replaces the instances (a rolling update, two at a time, one
+  always serving). Every instance in a run has the same settings. Each batch
+  takes about 4 minutes. The bundle is uploaded as `app-<hash>.tar.gz`, so a
+  new build is what triggers the replacement.
+- `./scale.sh N` changes the instance count without touching anything else.
 - The first build installs `uv` into `infra/build/.tools` and downloads a
   Python 3.12 for building wheels.
 - The Locust instance is only created once `build/locust.tar.gz` exists.
@@ -167,7 +178,27 @@ curl localhost:8080/stats/CODE     # click count goes up
 the API docs. This path skips the ALB; only the Locust instance can send
 traffic through the ALB.
 
-### 3. Debugging an instance
+### 3. Scaling and replacement
+
+The design requires that a link created through one instance resolves through
+any other, and that links and click counts survive an instance being replaced.
+`asg-check.sh` tests both directly on the instances. Only Locust can reach the
+ALB, and our permission set can't use SSM Run Command, so it opens an SSM
+port-forwarding tunnel to each instance (local ports 18080 and up):
+
+```bash
+./scale.sh 2               # at least two instances for the cross-instance check
+./asg-check.sh             # create a link on one, resolve it on every one, check the shared count
+./asg-check.sh --replace   # also terminate the creator, wait for the ASG to replace it, check again
+```
+
+`--replace` uses `terminate-instance-in-auto-scaling-group` without lowering
+the desired count, so the ASG launches a replacement (about 4 minutes). The ASG
+also replaces any instance that fails the ALB health check on its own. In
+CloudWatch, the target group's `HealthyHostCount` shows scaling and replacement
+(ASG group metrics would be clearer, but our permission set can't enable them).
+
+### 4. Debugging an instance
 
 ```bash
 aws ssm start-session --target <instance-id>

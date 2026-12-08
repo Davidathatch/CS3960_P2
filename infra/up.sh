@@ -30,7 +30,12 @@ aws cloudformation deploy --region "$REGION" \
 BUCKET=$(aws cloudformation describe-stacks --region "$REGION" --stack-name p2-persistent \
   --query "Stacks[0].Outputs[?OutputKey=='ArtifactBucket'].OutputValue" --output text)
 [ -f build/app.tar.gz ] || ./build.sh   # run ./build.sh yourself to pick up app changes
-aws s3 cp build/app.tar.gz "s3://$BUCKET/app.tar.gz"
+# Name the bundle after its hash: a rebuilt app gets a new key, which changes the
+# launch template, so the ASG replaces the running instances with ones on the new code.
+if command -v sha256sum >/dev/null; then HASH=$(sha256sum build/app.tar.gz)
+else HASH=$(shasum -a 256 build/app.tar.gz); fi
+APP_KEY="app-${HASH:0:12}.tar.gz"
+aws s3 cp build/app.tar.gz "s3://$BUCKET/$APP_KEY"
 
 # The Locust instance is only created once there is a Locust bundle to run.
 LOCUST=false
@@ -44,7 +49,12 @@ aws cloudformation deploy --region "$REGION" \
   --capabilities CAPABILITY_IAM \
   --parameter-overrides \
     InstanceSubnetIds="$INSTANCE_SUBNETS" EndpointSubnetIds="$ENDPOINT_SUBNETS" \
-    CacheEnabled="$CACHE" DesiredCapacity="$COUNT" EnableLocust="$LOCUST"
+    CacheEnabled="$CACHE" DesiredCapacity="$COUNT" EnableLocust="$LOCUST" \
+    AppBundleKey="$APP_KEY"
+
+# CloudFormation returns once instances are launched, not once they serve
+# traffic, so wait for every one to pass the ALB health check.
+./wait-healthy.sh
 
 aws cloudformation describe-stacks --region "$REGION" --stack-name p2-session \
   --query "Stacks[0].Outputs" --output table

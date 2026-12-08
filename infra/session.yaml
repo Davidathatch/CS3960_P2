@@ -40,6 +40,13 @@ Parameters:
   HealthCheckPath:
     Type: String
     Default: /health
+  AppBundleKey:
+    Type: String
+    Default: app.tar.gz
+    Description: >
+      S3 key of the app bundle in the artifact bucket. up.sh names it after the
+      bundle's hash, so a rebuilt app changes the launch template and the ASG
+      rolls the instances onto it.
   EnableLocust:
     Type: String
     Default: "false"
@@ -212,8 +219,12 @@ Resources:
               # The app needs Python >= 3.12; AL2023's default python3 is 3.9.
               dnf install -y python3.12
               mkdir -p /opt/app && cd /opt/app
-              aws s3 cp s3://${Bucket}/app.tar.gz . --region ${AWS::Region}
+              aws s3 cp s3://${Bucket}/${AppBundleKey} app.tar.gz --region ${AWS::Region}
               tar xzf app.tar.gz
+              # Name the backend after the instance ID (IMDSv2) so /backend shows which
+              # ASG instance answered.
+              IMDS_TOKEN=$(curl -sf -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
+              INSTANCE_ID=$(curl -sf -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
               python3.12 -m venv /opt/app/venv
               # wheels/ is vendored into the bundle (built by build.sh) because pip can't reach PyPI.
               /opt/app/venv/bin/pip install --no-index --find-links wheels/ -r requirements.txt
@@ -223,6 +234,7 @@ Resources:
               [Service]
               WorkingDirectory=/opt/app
               Environment=TABLE_NAME=${Table}
+              Environment=BACKEND_ID=$INSTANCE_ID
               Environment=AWS_REGION=${AWS::Region}
               Environment=CACHE_ENABLED=${CacheEnabled}
               Environment=PORT=${Port}
@@ -241,6 +253,18 @@ Resources:
   AppAsg:
     Type: AWS::AutoScaling::AutoScalingGroup
     DependsOn: [SsmEndpoint, SsmMessagesEndpoint, Ec2MessagesEndpoint]
+    # A changed launch template (new CacheEnabled, new app bundle, new instance
+    # type) replaces the running instances; without this they would keep the old
+    # settings and an experiment run would mix cached and uncached instances.
+    # Replaces two at a time but keeps one serving. There is no CloudFormation
+    # endpoint in the VPC, so instances can't cfn-signal: CloudFormation just waits
+    # PauseTime per batch, and up.sh/scale.sh then wait for every target to be healthy.
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 1
+        MaxBatchSize: 2
+        PauseTime: PT4M
+        WaitOnResourceSignals: false
     Properties:
       MinSize: "1"
       MaxSize: "4"                     # hard cap from the design doc
@@ -251,7 +275,11 @@ Resources:
         Version: !GetAtt AppLaunchTemplate.LatestVersionNumber
       TargetGroupARNs: [!Ref TargetGroup]
       HealthCheckType: ELB
-      HealthCheckGracePeriod: 180
+      # Boot (dnf + pip install from the bundle) takes about 3-4 minutes. A shorter
+      # grace period lets the ASG kill instances that are still booting.
+      HealthCheckGracePeriod: 300
+      # No MetricsCollection: our permission set denies autoscaling:EnableMetricsCollection.
+      # The ALB's HealthyHostCount metric shows scaling and replacement instead.
       Tags:
         - { Key: Name, Value: p2-shortener, PropagateAtLaunch: true }
 
@@ -270,7 +298,7 @@ Resources:
         HttpTokens: required
       BlockDeviceMappings:
         - DeviceName: /dev/xvda
-          Ebs: { VolumeSize: 8, VolumeType: gp3, Iops: 3000, Throughput: 125, Encrypted: true, DeleteOnTermination: true }
+          Ebs: { VolumeSize: 8, VolumeType: gp3, Iops: 3000, Encrypted: true, DeleteOnTermination: true }
       UserData:
         Fn::Base64: !Sub
           - |
@@ -295,3 +323,5 @@ Outputs:
     Value: !Ref LocustInstance
   AppAsgName:
     Value: !Ref AppAsg
+  TargetGroupArn:
+    Value: !Ref TargetGroup
