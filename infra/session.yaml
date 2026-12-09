@@ -299,17 +299,33 @@ Resources:
       BlockDeviceMappings:
         - DeviceName: /dev/xvda
           Ebs: { VolumeSize: 8, VolumeType: gp3, Iops: 3000, Encrypted: true, DeleteOnTermination: true }
+      # Runs once per instance: after changing the locustfile, ./down.sh then ./up.sh.
       UserData:
         Fn::Base64: !Sub
           - |
             #!/bin/bash
             set -euxo pipefail
-            dnf install -y python3 python3-pip
+            # Locust needs Python >= 3.10; AL2023's default python3 is 3.9.
+            dnf install -y python3.12
             mkdir -p /opt/locust && cd /opt/locust
             aws s3 cp s3://${Bucket}/locust.tar.gz . --region ${AWS::Region}
             tar xzf locust.tar.gz
-            pip3 install --no-index --find-links wheels/ locust
-            echo "http://${AlbDns}" > /opt/locust/TARGET
+            python3.12 -m venv /opt/locust/venv
+            /opt/locust/venv/bin/pip install --no-index --find-links wheels/ -r requirements.txt
+            # Web UI on localhost only; experiment.sh reaches it through an SSM tunnel.
+            cat > /etc/systemd/system/locust.service <<EOF
+            [Unit]
+            After=network-online.target
+            [Service]
+            WorkingDirectory=/opt/locust
+            ExecStart=/opt/locust/venv/bin/locust -f locustfile.py --host http://${AlbDns} --web-host 127.0.0.1 --web-port 8089
+            Restart=always
+            LimitNOFILE=10000
+            [Install]
+            WantedBy=multi-user.target
+            EOF
+            systemctl daemon-reload
+            systemctl enable --now locust
           - Bucket: { "Fn::ImportValue": !Sub "${PersistentStackName}-ArtifactBucket" }
             AlbDns: !GetAtt Alb.DNSName
       Tags:

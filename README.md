@@ -5,9 +5,10 @@ scaled out to several instances behind an internal ALB, with links stored in
 DynamoDB. See [docs/design.md](docs/design.md) for the design.
 
 > **Status:** the infrastructure deploys and serves the app. The app (in
-> [`app/`](app/)) now stores links and click counts in DynamoDB, so a link
+> [`app/`](app/)) stores links and click counts in DynamoDB, so a link
 > created on one instance resolves on any other (checked on AWS with two
-> instances). The per-instance cache and the Locust load generator aren't set up yet.
+> instances). It has an optional per-instance cache for the P2c experiment, and
+> [`locust/`](locust/) is the load test. See [Running the experiment](#running-the-experiment).
 
 ## `app/`
 
@@ -17,12 +18,21 @@ with its in-memory dictionaries replaced by the shared DynamoDB table:
 | Endpoint | DynamoDB calls |
 |---|---|
 | `POST /links` | `PutItem` with `attribute_not_exists(code)`, so two instances can't claim the same code; retries with a new code if taken |
-| `GET /u/{code}` | `GetItem` for the URL (eventually consistent, retried once strongly consistent on a miss), then `UpdateItem ADD clicks 1` (atomic, so no lost clicks) |
+| `GET /u/{code}` | `GetItem` for the URL (eventually consistent, retried once strongly consistent on a miss), then `UpdateItem ADD clicks 1` (atomic, so no lost clicks). With the cache on, a cache hit skips the `GetItem`; the click-count write always happens |
 | `GET /stats/{code}` | `GetItem`, strongly consistent |
 | `GET /links` | `Scan` of the whole table (for the web page; keep it out of load tests) |
+| `GET /cache-stats` | none: this instance's cache hits, misses and size |
 
 It reads `TABLE_NAME`, `AWS_REGION` and `BACKEND_ID` from the environment
-(`session.yaml` sets them). The tests use a fake DynamoDB
+(`session.yaml` sets them).
+
+**The per-instance cache** (for the P2c experiment) is off unless
+`CACHE_ENABLED=true` (`./up.sh true` sets it). It holds the
+`CACHE_MAX_ENTRIES` (default 100) most recently used links for
+`CACHE_TTL_SECONDS` (default 60). The size is small on purpose: with room for
+all 1,000 test links, even traffic would hit nearly as often as skewed traffic.
+With the cache on, every redirect carries an `X-Cache: HIT` or `MISS` header,
+so Locust can count hits across all instances. The tests use a fake DynamoDB
 ([moto](https://docs.getmoto.org/)), so they need no AWS account:
 
 ```bash
@@ -36,12 +46,15 @@ uv run python -m unittest discover -s tests -v
 |---|---|
 | `persistent.yaml` | CloudFormation stack `p2-persistent`. Free or nearly free while idle, so it stays up between sessions: DynamoDB table, artifact S3 bucket, S3/DynamoDB gateway endpoints. Re-exports the course security groups for the session stack. |
 | `session.yaml` | CloudFormation stack `p2-session`. **Billed hourly**, so create it for a work session and delete it after: IAM roles, SSM interface endpoints, internal ALB, auto-scaling group of app instances, and (optionally) the Locust instance. |
-| `build.sh` | Builds `build/app.tar.gz`: the app in `../app` plus all its dependencies as ARM/Python 3.12 wheels, because the instances have no internet access. |
+| `build.sh` | Builds `build/app.tar.gz` (the app in `../app`) and `build/locust.tar.gz` (the load test in `../locust`), each with all its dependencies as ARM/Python 3.12 wheels, because the instances have no internet access. |
 | `up.sh` | Starts a session: deploys `p2-persistent`, uploads the bundles, deploys `p2-session`. |
 | `down.sh` | Ends a session: deletes `p2-session`. Leaves `p2-persistent` alone. |
 | `scale.sh` | Changes the number of app instances (1–4) in a running session through CloudFormation, then waits for them to be healthy. |
 | `wait-healthy.sh` | Waits until every ASG instance passes the ALB health check. `up.sh` and `scale.sh` call it. |
 | `asg-check.sh` | Checks that a link created on one instance resolves on all of them, and with `--replace` that it survives the instance being replaced. |
+| `experiment.sh` | Runs one load test on the Locust instance and saves the results in `../results/<name>/`. See [Running the experiment](#running-the-experiment). |
+| `locust-ui.sh` | Opens Locust's web UI at `http://localhost:8089` to watch a run live. |
+| `metrics.py` | Saves each run's CloudWatch metrics (DynamoDB capacity, ALB latency and errors, healthy hosts, CPU) next to its results. |
 | `config.env` | Team network settings (VPC, subnets, route table, security groups). Copy from `config.env.example`. |
 
 ### How it fits together
@@ -105,7 +118,10 @@ cp config.env.example config.env   # first time only; fill in from the baseline 
 - `./scale.sh N` changes the instance count without touching anything else.
 - The first build installs `uv` into `infra/build/.tools` and downloads a
   Python 3.12 for building wheels.
-- The Locust instance is only created once `build/locust.tar.gz` exists.
+- The Locust instance is only created once `build/locust.tar.gz` exists, which
+  `build.sh` builds. Its boot script runs only once, so after changing
+  `locust/locustfile.py`, run `./build.sh`, `./down.sh` and `./up.sh` to get a
+  Locust instance with the new file.
 - If the stack fails to create, find the first failure. It's usually a
   permission the course policy doesn't allow:
 
@@ -207,3 +223,41 @@ sudo systemctl status shortener
 sudo journalctl -u shortener -n 50         # app logs
 curl localhost:8080/health
 ```
+
+On the Locust instance, the service is `locust` (`sudo journalctl -u locust -n 50`).
+
+## Running the experiment
+
+Each run seeds 1,000 fresh links, then 50 Locust users send at most 100 req/s:
+98% redirects (not followed, so nothing leaves the VPC) and 2% new links.
+`even` traffic picks any of the 1,000 links; `skewed` sends 90% of redirects to
+10 of them. Stats are reset after a 30 s warm-up.
+
+**Announce it in the team chat first**: the team shares one `p2-session` stack.
+Then, from `infra/` (about an hour):
+
+```bash
+aws cloudformation describe-stacks --stack-name p2-session \
+  --query 'Stacks[0].StackStatus' --output text   # "does not exist" = nobody's using it
+
+./build.sh && ./up.sh false 2                      # cache OFF, 2 app instances + Locust (~10 min)
+./asg-check.sh                                     # links work across instances
+./experiment.sh smoke even 1                       # 1-minute smoke test: expect 0 failures
+./experiment.sh off-even even 5
+./experiment.sh off-skewed skewed 5
+./experiment.sh replace even 8 --replace-at 60     # terminate one instance under load
+./up.sh true 2                                     # cache ON: replaces the instances (~10 min)
+./experiment.sh on-even even 5
+./experiment.sh on-skewed skewed 5
+python3 metrics.py                                 # ~5 min after the last run
+./down.sh                                          # never skip: about $3-4/day if left up
+```
+
+Then commit `results/`. Each `results/<run>/` holds Locust's `requests.csv`,
+`failures.csv`, `exceptions.csv` and HTML report (charts over time), the live
+stats as `stats.json`, `meta.json` (settings, instance IDs, times, commit) and,
+after `metrics.py`, `cloudwatch.json`.
+
+Commit the code before `./build.sh`, since `meta.json` records the commit.
+`./locust-ui.sh` shows a run live at `http://localhost:8089`. Total load is
+about 29 minutes at 100 req/s, inside the P2a budget.

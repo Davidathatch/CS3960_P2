@@ -1,0 +1,67 @@
+{
+  "current_fail_per_sec": 0.0,
+  "current_response_time_percentiles": {
+    "response_time_percentile_0.5": 90,
+    "response_time_percentile_0.95": 110
+  },
+  "current_rps": 100.0,
+  "errors": [],
+  "fail_ratio": 0.0,
+  "state": "running",
+  "stats": [
+    {
+      "avg_content_length": 86.90729483282675,
+      "avg_response_time": 74.9629783161155,
+      "current_fail_per_sec": 0.0,
+      "current_rps": 1.9,
+      "max_response_time": 190.0,
+      "median_response_time": 80,
+      "method": "POST",
+      "min_response_time": 23.0,
+      "name": "/links",
+      "num_failures": 0,
+      "num_requests": 658,
+      "response_time_percentile_0.95": 110,
+      "response_time_percentile_0.99": 140,
+      "total_fail_per_sec": 0.0,
+      "total_rps": 2.191284291432134
+    },
+    {
+      "avg_content_length": 0.0,
+      "avg_response_time": 88.14796985264681,
+      "current_fail_per_sec": 0.0,
+      "current_rps": 98.1,
+      "max_response_time": 267.0,
+      "median_response_time": 92,
+      "method": "GET",
+      "min_response_time": 23.0,
+      "name": "/u/[code]",
+      "num_failures": 0,
+      "num_requests": 29392,
+      "response_time_percentile_0.95": 110,
+      "response_time_percentile_0.99": 150,
+      "total_fail_per_sec": 0.0,
+      "total_rps": 97.88180530968583
+    },
+    {
+      "avg_content_length": 1.9029950083194676,
+      "avg_response_time": 87.8592602209984,
+      "current_fail_per_sec": 0.0,
+      "current_rps": 100.0,
+      "max_response_time": 267.0,
+      "median_response_time": 92,
+      "method": "",
+      "min_response_time": 23.0,
+      "name": "Aggregated",
+      "num_failures": 0,
+      "num_requests": 30050,
+      "response_time_percentile_0.95": 110,
+      "response_time_percentile_0.99": 150,
+      "total_fail_per_sec": 0.0,
+      "total_rps": 100.07308960111797
+    }
+  ],
+  "total_fail_per_sec": 0.0,
+  "total_rps": 100.07308960111797,
+  "user_count": 50
+}
