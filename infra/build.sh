@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Build build/app.tar.gz for the link shortener instances.
+# Build build/app.tar.gz for the link shortener instances, and
+# build/locust.tar.gz for the Locust load generator.
 #
 # The instances are ARM (t4g), run Python 3.12, and have no internet access, so
-# the bundle carries the app plus every dependency as an aarch64/cp312 wheel.
+# each bundle carries its code plus every dependency as an aarch64/cp312 wheel.
 #
-# The app source is ../app in this repo (the P1 shortener ported to DynamoDB).
+# The app source is ../app in this repo (the P1 shortener ported to DynamoDB);
+# the load test is ../locust.
 #
 # Usage: ./build.sh
 # Needs: git, and uv (installed into build/.tools if missing).
@@ -56,3 +58,25 @@ echo "$COMMIT" > "$STAGE/VERSION"
 
 tar czf "$BUILD/app.tar.gz" -C "$STAGE" .
 echo "Built $BUILD/app.tar.gz from $COMMIT ($(ls "$STAGE/wheels" | wc -l) wheels)"
+
+# ---------- Locust bundle ----------
+# requirements.txt is already pinned for ARM/Python 3.12. gevent only ships
+# manylinux_2_28 ARM wheels (fine on AL2023), and pip needs that tag listed.
+LOCUST_DIR="../locust"
+LSTAGE="$BUILD/locust"
+rm -rf "$LSTAGE" "$BUILD/locust.tar.gz"
+mkdir -p "$LSTAGE"
+
+LOCUST_COMMIT=$(git rev-parse --short HEAD)
+[ -z "$(git status --porcelain -- "$LOCUST_DIR")" ] || LOCUST_COMMIT="$LOCUST_COMMIT+uncommitted"
+cp "$LOCUST_DIR/locustfile.py" "$LOCUST_DIR/requirements.txt" "$LSTAGE/"
+echo "$LOCUST_COMMIT" > "$LSTAGE/VERSION"
+
+"$UV" run --no-project --python "$PY_VERSION" --with pip -- \
+  python -m pip download --quiet --no-deps \
+    -r "$LSTAGE/requirements.txt" -d "$LSTAGE/wheels" \
+    --platform manylinux2014_aarch64 --platform manylinux_2_28_aarch64 \
+    --python-version "$PY_VERSION" --implementation cp --only-binary=:all:
+
+tar czf "$BUILD/locust.tar.gz" -C "$LSTAGE" .
+echo "Built $BUILD/locust.tar.gz from $LOCUST_COMMIT ($(ls "$LSTAGE/wheels" | wc -l) wheels)"
