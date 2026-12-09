@@ -62,25 +62,32 @@ echo "Run '$NAME': traffic=$TRAFFIC cache=$CACHE instances=[$INSTANCES] minutes=
 TUNNEL_PID=""
 RUNNING=false
 open_tunnel() {
+  # Own process group (set -m), so Ctrl-C doesn't close the tunnel before
+  # cleanup has used it to stop Locust.
+  set -m
   aws ssm start-session --region "$REGION" --target "$LOCUST_ID" \
     --document-name AWS-StartPortForwardingSession \
     --parameters "{\"portNumber\":[\"8089\"],\"localPortNumber\":[\"$PORT\"]}" >/dev/null 2>&1 &
   TUNNEL_PID=$!
+  set +m
 }
 locust_api() { curl -sf "localhost:$PORT$1" "${@:2}"; }   # <path> [curl args]
 cleanup() {
   # Never leave load running if the script stops early.
   if $RUNNING; then
     echo "Stopping the Locust run..." >&2
-    locust_api /stop -X POST >/dev/null 2>&1 || true
+    locust_api /stop -X POST >/dev/null 2>&1 ||
+      echo "WARNING: couldn't reach Locust to stop it; it may still be sending load" >&2
   fi
   if [ -n "$TUNNEL_PID" ]; then
-    pkill -P "$TUNNEL_PID" 2>/dev/null || true   # the session-manager-plugin child holds the port
+    kill -- -"$TUNNEL_PID" 2>/dev/null || true   # the whole group, incl. session-manager-plugin
+    pkill -P "$TUNNEL_PID" 2>/dev/null || true
     kill "$TUNNEL_PID" 2>/dev/null || true
     wait "$TUNNEL_PID" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM   # make Ctrl-C go through cleanup
 
 live_stat() {
   locust_api /stats/requests | python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"

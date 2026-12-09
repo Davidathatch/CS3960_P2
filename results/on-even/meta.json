@@ -1,0 +1,28 @@
+{
+  "name": "on-even",
+  "traffic": "even",
+  "cache_enabled": true,
+  "app_instances": [
+    "i-0359e0d5fe5a06380",
+    "i-091cf09307738e077"
+  ],
+  "users": 50,
+  "spawn_rate": 10,
+  "max_requests_per_user_per_second": 2,
+  "warmup_seconds": 30,
+  "minutes": 5,
+  "started_utc": "2026-12-09T04:16:11Z",
+  "measure_start_utc": "2026-12-09T04:16:52Z",
+  "measure_end_utc": "2026-12-09T04:21:52Z",
+  "replace_at_seconds": null,
+  "replaced_instance": null,
+  "replaced_at_utc": null,
+  "commit": "94b9c7e+uncommitted",
+  "app_bundle": "app-870e592f27c1.tar.gz",
+  "region": "us-west-2",
+  "table": "p2-persistent-LinksTable-O47SD5XKMZI0",
+  "alb": "app/p2-sessi-Alb-zzLCMoNg5fDA/14f3498e7032918d",
+  "target_group": "targetgroup/p2-ses-Targe-YTAPKMXBAT05/500c036a7492cb9b",
+  "asg": "p2-session-AppAsg-dzfGyxR546XG",
+  "locust_instance": "i-036d2a7bf37968854"
+}
