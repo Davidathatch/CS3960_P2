@@ -37,7 +37,9 @@ class UrlShortenerTest(unittest.IsolatedAsyncioTestCase):
         self.aws = mock_aws()
         self.aws.start()
         # The app caches its client; drop it so it's rebuilt inside the mock.
+        # Same for the link cache, so every test starts with an empty one.
         shortener.dynamodb.cache_clear()
+        shortener.link_cache.cache_clear()
 
         self.ddb = boto3.client("dynamodb", region_name=REGION)
         self.ddb.create_table(
@@ -49,6 +51,7 @@ class UrlShortenerTest(unittest.IsolatedAsyncioTestCase):
 
     def tearDown(self):
         shortener.dynamodb.cache_clear()
+        shortener.link_cache.cache_clear()
         self.aws.stop()
         self.env.stop()
 
@@ -163,6 +166,81 @@ class UrlShortenerTest(unittest.IsolatedAsyncioTestCase):
 
         response = await self.client.get(f"/stats/{link['code']}")
         self.assertEqual(response.json()["clicks"], 100)
+
+    # ---------- per-instance cache ----------
+
+    async def redirect_twice(self, code):
+        """Two redirects, counting how many times the app read DynamoDB."""
+        with patch.object(shortener, "get_url", wraps=shortener.get_url) as reads:
+            first = await self.client.get(f"/u/{code}", follow_redirects=False)
+            second = await self.client.get(f"/u/{code}", follow_redirects=False)
+        return first, second, reads.call_count
+
+    async def test_cache_is_off_by_default(self):
+        link = await self.create()
+        first, second, reads = await self.redirect_twice(link["code"])
+
+        self.assertEqual(reads, 2)  # every redirect reads the table
+        self.assertNotIn("x-cache", first.headers)
+        self.assertNotIn("x-cache", second.headers)
+
+    async def test_cache_hit_skips_the_read_but_still_counts_the_click(self):
+        link = await self.create()
+        with patch.dict(os.environ, {"CACHE_ENABLED": "true"}):
+            first, second, reads = await self.redirect_twice(link["code"])
+            cache_stats = (await self.client.get("/cache-stats")).json()
+
+        self.assertEqual(reads, 1)
+        self.assertEqual(first.headers["x-cache"], "MISS")
+        self.assertEqual(second.headers["x-cache"], "HIT")
+        self.assertEqual(second.headers["location"], "https://www.utah.edu/")
+        self.assertEqual((await self.client.get(f"/stats/{link['code']}")).json()["clicks"], 2)
+        self.assertEqual(
+            {k: cache_stats[k] for k in ("enabled", "hits", "misses", "entries")},
+            {"enabled": True, "hits": 1, "misses": 1, "entries": 1},
+        )
+
+    async def test_unknown_code_is_not_cached(self):
+        with patch.dict(os.environ, {"CACHE_ENABLED": "true"}):
+            first, second, reads = await self.redirect_twice("nope00")
+
+        self.assertEqual((first.status_code, second.status_code), (404, 404))
+        self.assertEqual(reads, 2)
+        self.assertEqual(shortener.link_cache().stats()["entries"], 0)
+
+    async def test_cache_size_comes_from_the_environment(self):
+        with patch.dict(os.environ, {"CACHE_MAX_ENTRIES": "7", "CACHE_TTL_SECONDS": "5"}):
+            stats = shortener.link_cache().stats()
+        self.assertEqual((stats["max_entries"], stats["ttl_seconds"]), (7, 5.0))
+
+
+class LinkCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 1000.0
+        clock = patch.object(shortener, "monotonic", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_entry_expires_after_the_ttl(self):
+        cache = shortener.LinkCache(max_entries=10, ttl_seconds=60)
+        cache.put("abc123", "https://example.com/")
+
+        self.now += 59
+        self.assertEqual(cache.get("abc123"), "https://example.com/")
+        self.now += 2
+        self.assertIsNone(cache.get("abc123"))
+        self.assertEqual(cache.stats()["entries"], 0)
+
+    def test_evicts_the_least_recently_used_link_when_full(self):
+        cache = shortener.LinkCache(max_entries=2, ttl_seconds=60)
+        cache.put("a", "https://a.example/")
+        cache.put("b", "https://b.example/")
+        cache.get("a")  # now "b" is the least recently used
+        cache.put("c", "https://c.example/")
+
+        self.assertIsNone(cache.get("b"))
+        self.assertEqual(cache.get("a"), "https://a.example/")
+        self.assertEqual(cache.get("c"), "https://c.example/")
 
 
 if __name__ == "__main__":
